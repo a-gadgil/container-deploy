@@ -1,0 +1,84 @@
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: pipeline-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 5
+    networks:
+      - pipeline-net
+
+  ingestion-api:
+    build: ./services/ingestion-go
+    container_name: pipeline-ingestion
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: "8080"
+      REDIS_ADDR: "redis:6379"
+    depends_on:
+      redis:
+        condition: service_healthy
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64m
+    cpus: "0.50"
+    stop_grace_period: 15s
+    restart: unless-stopped
+    networks:
+      - pipeline-net
+
+  fulfillment-worker:
+    build: ./services/fulfillment-java
+    container_name: pipeline-fulfillment
+    environment:
+      REDIS_HOST: "redis"
+      REDIS_PORT: "6379"
+      CONSUMER_NAME: "worker-java-container-1"
+    depends_on:
+      redis:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 384m
+    cpus: "0.75"
+    stop_grace_period: 20s
+    restart: unless-stopped
+    networks:
+      - pipeline-net
+
+  notifier:
+    build: ./services/notifier-node
+    container_name: pipeline-notifier
+    environment:
+      REDIS_URL: "redis://redis:6379"
+      CONSUMER_NAME: "notifier-node-container-1"
+    depends_on:
+      redis:
+        condition: service_healthy
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    cpus: "0.50"
+    stop_grace_period: 15s
+    restart: unless-stopped
+    networks:
+      - pipeline-net
+
+networks:
+  pipeline-net:
+    driver: bridge
