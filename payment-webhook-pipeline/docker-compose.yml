@@ -1,0 +1,174 @@
+networks:
+  edge_net:
+    driver: bridge
+  backend_net:
+    driver: bridge
+    internal: true
+
+volumes:
+  pay_pg_data:
+  pay_rabbit_data:
+
+services:
+  pay-postgres:
+    image: postgres:16-alpine
+    container_name: pay-postgres
+    environment:
+      POSTGRES_DB: payment_ledger_db
+      POSTGRES_USER: polyglot_app
+      POSTGRES_PASSWORD: polyglot_dev_pass
+    volumes:
+      - pay_pg_data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    networks:
+      - backend_net
+    mem_limit: 256m
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U polyglot_app -d payment_ledger_db"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  pay-redis:
+    image: redis:7-alpine
+    container_name: pay-redis
+    user: "999:999"
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb"]
+    read_only: true
+    tmpfs:
+      - /data:size=16m
+    cap_drop:
+      - ALL
+    networks:
+      - backend_net
+    mem_limit: 96m
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  pay-rabbitmq:
+    image: rabbitmq:3.13-alpine
+    container_name: pay-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_VHOST: /payments
+      RABBITMQ_DEFAULT_USER: pay_worker
+      RABBITMQ_DEFAULT_PASS: pay_dev_pass
+    volumes:
+      - pay_rabbit_data:/var/lib/rabbitmq
+    networks:
+      - backend_net
+    mem_limit: 320m
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  pay-node-webhook:
+    build:
+      context: ./node-webhook
+    container_name: pay-node-webhook
+    environment:
+      APP_HOST: 0.0.0.0
+      APP_PORT: "8100"
+      REDIS_URL: redis://pay-redis:6379
+      RABBITMQ_URL: amqp://pay_worker:pay_dev_pass@pay-rabbitmq:5672/%2Fpayments
+      WEBHOOK_SECRET: whsec_local_dev_hmac_secret_2026
+    read_only: true
+    cap_drop:
+      - ALL
+    networks:
+      - backend_net
+    mem_limit: 160m
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      pay-redis:
+        condition: service_healthy
+      pay-rabbitmq:
+        condition: service_healthy
+
+  pay-go-worker:
+    build:
+      context: ./go-worker
+    container_name: pay-go-worker
+    restart: unless-stopped
+    environment:
+      POSTGRES_URL: postgresql://polyglot_app:polyglot_dev_pass@pay-postgres:5432/payment_ledger_db?sslmode=disable
+      REDIS_URL: redis://pay-redis:6379
+      RABBITMQ_URL: amqp://pay_worker:pay_dev_pass@pay-rabbitmq:5672/%2Fpayments
+    read_only: true
+    cap_drop:
+      - ALL
+    networks:
+      - backend_net
+    mem_limit: 64m
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      pay-postgres:
+        condition: service_healthy
+      pay-redis:
+        condition: service_healthy
+      pay-rabbitmq:
+        condition: service_healthy
+
+  pay-java-ledger:
+    build:
+      context: ./java-ledger
+    container_name: pay-java-ledger
+    environment:
+      APP_HOST: 0.0.0.0
+      APP_PORT: "8102"
+      JDBC_POSTGRES_URL: jdbc:postgresql://pay-postgres:5432/payment_ledger_db
+      POSTGRES_USER: polyglot_app
+      POSTGRES_PASSWORD: polyglot_dev_pass
+      REDIS_HOST: pay-redis
+      REDIS_PORT: "6379"
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    cap_drop:
+      - ALL
+    networks:
+      - backend_net
+    mem_limit: 384m
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      pay-postgres:
+        condition: service_healthy
+      pay-redis:
+        condition: service_healthy
+
+  pay-nginx:
+    image: nginxinc/nginx-unprivileged:1.27-alpine
+    container_name: pay-nginx
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx:size=16m
+      - /var/run:size=4m
+      - /tmp:size=8m
+    cap_drop:
+      - ALL
+    networks:
+      - edge_net
+      - backend_net
+    mem_limit: 64m
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      - pay-node-webhook
+      - pay-java-ledger
